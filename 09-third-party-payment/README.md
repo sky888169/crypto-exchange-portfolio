@@ -177,13 +177,22 @@ func (s *CallbackService) HandleAlchemyPay(ctx context.Context, params map[strin
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How is a new payment provider added?**  
-A: Implement the `UrlBuilder` interface and add one line to the `registry` map. Zero changes to handler or existing providers — pure Open/Closed Principle.
+**URL Generation Flow**
+1. User selects a payment provider (e.g. AlchemyPay) and submits symbol / amount / currency / address
+2. Handler resolves the provider via `GetProvider(code)` — falls back to `DefaultProvider` for unknown codes
+3. Provider loads channel-scoped API credentials from `static_otc_third_payment_key` table
+4. HMAC-signed redirect URL built with sorted query params → returned to client
+5. Client is redirected to provider's checkout page with amount and address pre-filled
 
-**Q: How are webhook replays prevented?**  
-A: `ThirdTradeOrder` has a unique index on `third_order_id`. A duplicate callback hits the `IsSettled` check first and returns early. Even if it passes the check, the `Create` will fail with a unique constraint error, which is caught and treated as success.
+**Webhook Settlement Flow**
+1. Provider sends callback to `/internal/payment/callback/{provider}`
+2. HMAC signature verified against shared secret
+3. Idempotency check: `ThirdTradeOrder.IsSettled(orderId)` — if already settled, return HTTP 200 immediately
+4. DB transaction: `IncreaseUsable(user, cryptoAmount)` + insert `ThirdTradeOrder` with unique `third_order_id`
+5. Unique index on `third_order_id` provides a second safety net against duplicate inserts
 
-**Q: How are API credentials managed across multiple brands?**  
-A: `getChannelConfig(ctx, channelID, providerCode)` loads from `static_otc_third_payment_key` table keyed by `(channel_id, provider_code)`. Each brand can use different accounts or different providers.
+**Adding a New Provider**
+1. Implement the `UrlBuilder` interface (`BuildURL` method)
+2. Add one entry to the `registry` map — zero other code changes needed

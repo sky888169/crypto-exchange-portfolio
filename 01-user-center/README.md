@@ -261,13 +261,13 @@ func (l *RedisLock) TryLock(ctx context.Context, key string, ttl time.Duration, 
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How does the platform support multiple brands with different KYC rules?**  
-A: Every channel has its own config rows in `channel_business_conf` defining KYC trigger conditions per feature. `KYCService.GetIntroduction()` loads channel-scoped configs and builds an unlock map dynamically — no hard-coded rules per brand.
-
-**Q: How is the invite code relationship established?**  
-A: At registration, `AgentRelationService.InitRelation()` parses the invite code, walks up the agent hierarchy, and writes a flattened record (`user_level_1` ... `user_level_N`) for efficient downstream commission calculation — O(1) ancestor lookup at trade time.
-
-**Q: What prevents duplicate registrations under concurrent requests?**  
-A: `RedisLock.TryLock("register:phone:{phone}")` acquires a Redis SET NX lock before the duplicate check + insert. Only one goroutine proceeds; the rest get `ErrLockFailed`.
+1. Client submits phone/email + verification code + password + optional invite code
+2. Handler normalizes invite code (trim slashes, cap at 6 chars), then calls `AccountService.RegisterByPhone()`
+3. A Redis distributed lock (`SET NX`) is acquired on the phone number to prevent duplicate concurrent registrations
+4. Inside the lock: duplicate check → bcrypt password hash → insert `User` record → commit
+5. If an invite code was provided, `AgentRelationService.InitRelation()` builds and stores the flattened agent hierarchy (`user_level_1` … `user_level_N`)
+6. On login, credentials are verified → 2FA checked (Google Auth or SMS) → risk control (IP + device) → JWT token issued
+7. KYC is channel-scoped: each channel independently configures which KYC levels are required and which business features they unlock (`kycIntroduction` builds a dynamic unlock map)
+8. All sensitive operations check fine-grained permission flags (`RequirePermission` middleware) before executing any business logic

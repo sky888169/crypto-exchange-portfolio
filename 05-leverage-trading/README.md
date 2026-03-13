@@ -255,13 +255,30 @@ func (a *InterestAccruer) AccrueAll(ctx context.Context) {
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How is the margin risk rate calculated?**  
-A: `risk_rate = (margin_balance + unrealized_pnl) / total_borrowed`. A background goroutine recalculates for all active margins every N seconds using fresh Redis tick prices. Below 1.3 → warning push; below 1.1 → forced liquidation market sell.
+**Symbol List API**
+1. Active margin symbols loaded from DB for the channel
+2. For each symbol: tick data read from `tick:{symbolID}` Redis hash, last 100 candles from `kline:{symbolID}:15min` Redis list
+3. Max leverage extracted from comma-separated `leverage_list` field
+4. Combined response returned in a single API call — zero DB queries for price/K-line data
 
-**Q: How is interest accrued?**  
-A: A cron goroutine runs hourly. For each active borrow, it computes `principal × hourly_rate × elapsed_hours`, appends to `accrued_interest`, and updates `last_accrual`. Truncation (not rounding) ensures users are never overcharged.
+**Borrow Flow**
+1. Borrow limit checked (per-user, per-asset, per-channel caps)
+2. Redis lock acquired on `borrow:{userID}:{itemID}`
+3. DB transaction: `IncreaseUsable` on margin account + insert `BorrowOrder` with `last_accrual = now()`
 
-**Q: How does the frontend get price + K-line data in one call?**  
-A: `GetSymbolList` reads from Redis only — `tick:{symbolID}` hash for price data and `kline:{symbolID}:15min` list for candles. Zero DB queries per symbol; sub-millisecond response.
+**Interest Accrual (hourly cron)**
+1. All active borrow orders fetched
+2. For each: `interest = principal × hourly_rate × elapsed_hours` (truncated, never rounded up)
+3. `accrued_interest` incremented and `last_accrual` updated in a DB transaction
+
+**Risk Monitoring (background goroutine)**
+1. Runs every N seconds; reads fresh tick prices from Redis
+2. `risk_rate = (margin_balance + unrealized_pnl) / total_liabilities`
+3. Rate < 1.3 → push notification to user
+4. Rate < 1.1 → forced market sell order placed; proceeds repay loan; surplus returned to user
+
+**Repayment**
+1. User repays principal + accrued interest
+2. Collateral (if any) released back to spot account in a DB transaction

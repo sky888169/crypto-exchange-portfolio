@@ -208,13 +208,29 @@ func (h *InternalKYCHandler) UpdateKYCResult(c *gin.Context) {
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How are internal APIs secured?**  
-A: `InternalAuth` middleware verifies `X-Internal-Token` header against a shared secret in config. Routes are mounted under `/internal/*` and additionally restricted to internal network IPs at the infrastructure level (nginx/VPC rules).
+**Authentication**
+1. All `/internal/*` routes pass through `InternalAuth` middleware
+2. `X-Internal-Token` header verified against shared secret in config
+3. Routes additionally restricted to internal network IPs at infrastructure level (nginx/VPC)
 
-**Q: How is double-settlement prevented?**  
-A: Every settlement includes an `order_id`. The handler checks `IsOrderSettled(orderID)` before proceeding. If already settled, it returns `already_settled` with HTTP 200 — the caller stops retrying. Even if the check races, the unique index on `(order_id, business_type)` in `user_coin_log` prevents duplicate inserts.
+**Trade Settlement (matching engine → `AddBalance`)**
+1. Engine calls `POST /internal/assets/add` after each fill
+2. `IsOrderSettled(orderID, businessType)` checked — if already settled, return `already_settled` (HTTP 200) immediately
+3. DB transaction: `IncreaseUsable(userID, itemID, amount)` + insert `UserCoinLog` with `order_id`
+4. Unique index on `(order_id, business_type)` in `user_coin_log` provides second-layer duplicate protection
 
-**Q: Why does swap settlement use `DecreaseFrozen` instead of `DecreaseUsable`?**  
-A: At swap order creation, the source asset is moved from `usable` to `frozen`. This prevents the user from spending it while the swap executes. Settlement then removes from `frozen` — no double-deduction is possible even under concurrent requests.
+**Swap Settlement (swap engine → `SwapSettle`)**
+1. Idempotency check on `swap_order_id`
+2. DB transaction: `DecreaseFrozen(fromItem)` + `IncreaseUsable(toItem)` + two `UserCoinLog` entries (`:out` and `:in` suffixed order IDs) + mark swap settled
+3. `DecreaseFrozen` used (not `DecreaseUsable`) because source asset was moved to frozen at swap creation time
+
+**KYC Result Callback (Sumsub → `UpdateKYCResult`)**
+1. Sumsub calls `POST /internal/kyc/result` with `result=approved|rejected`
+2. On `approved`: `KYCService.Approve()` updates user's KYC level → post-KYC feature unlocks triggered asynchronously in a goroutine
+3. On `rejected`: `KYCService.Reject()` updates status; user notified
+
+**Balance Query (`GetBalance`)**
+1. Called by other microservices needing to verify a user's balance before operations
+2. Returns `usable`, `frozen`, and `total` for a given `(userID, itemID, accountType)`

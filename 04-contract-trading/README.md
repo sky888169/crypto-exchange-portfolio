@@ -317,13 +317,27 @@ func (f *FundingSettler) Settle(ctx context.Context, symbolID int64) error {
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How is liquidation price calculated?**  
-A: `liq_price = entry_price × (1 ± 1/leverage)` adjusted for maintenance margin rate. Computed in `CalculationService.CalcLiqPrice()` using `shopspring/decimal` and stored in `position_order` at creation.
+**Open Position**
+1. Handler validates leverage, direction, symbol availability and KYC level
+2. Required margin = `notional / leverage` + maintenance margin buffer (computed via `CalculationService`)
+3. Liquidation price pre-calculated and stored in `position_order` at creation time
+4. Redis lock acquired → margin balance checked → DB transaction: `DecreaseUsable` + `IncreaseFrozen` + insert position record
+5. Order submitted to futures engine asynchronously; position status updated on fill callback
 
-**Q: How does the funding rate mechanism work?**  
-A: A `cron.Schedule` goroutine triggers `FundingSettler.Settle()` every 8 hours per symbol. It computes `notional × rate` per position, then credits/debits each user's margin balance in a DB transaction. Long pays short when rate > 0.
+**Funding Rate Settlement (every 8 hours)**
+1. Cron goroutine triggers `FundingSettler.Settle()` per symbol
+2. Current funding rate fetched from `fund_rate` table
+3. For each open position: `funding = notional × rate`; long pays when rate > 0, short pays when rate < 0
+4. Each settlement credited/debited to margin balance in an individual DB transaction
 
-**Q: What prevents a position from going into negative margin?**  
-A: The margin monitor goroutine continuously calculates `margin_ratio = current_margin / notional`. When ratio < maintenance threshold, it triggers forced liquidation via a market close order to the engine, protecting the platform from bad debt.
+**Stop-Loss / Take-Profit**
+1. Plan order stored in `plan_order` table with `trigger_price` and `trigger_type`
+2. Price monitor goroutine evaluates all pending plan orders on each tick
+3. When trigger condition met: market close order fired to engine automatically
+
+**Liquidation**
+1. Margin monitor goroutine recalculates `margin_ratio = margin / notional` continuously
+2. Ratio < warning threshold → push notification to user
+3. Ratio < liquidation threshold → forced market close order sent to engine; remaining margin (after fees) returned to user

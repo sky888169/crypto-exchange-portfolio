@@ -217,13 +217,25 @@ func (e *EarningSettler) SettleAll(ctx context.Context, date string) {
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How does the profit-split work?**  
-A: `trader_profit` is stored as basis points (10500 = 5% to operator). `CalcProfitSplit()` normalizes this to decimal ratios. Storing basis points avoids float precision issues and makes the "no split" case (10000) explicit and safe.
+**Purchase Flow**
+1. Handler validates amount range (min/max), balance, and KYC level
+2. Redis lock acquired on `buy_finance:{userID}:{productID}` — serializes concurrent purchases
+3. Inside lock: product remaining capacity re-validated (prevents TOCTOU oversell)
+4. DB transaction: insert `FinancesOrder` (with `annual_rate` snapshot) → upsert position → `DecreaseUsable(user)` + `IncreaseUsable(escrow)` → `IncreaseSold` on product → mark voucher used (if any)
 
-**Q: How is overselling prevented?**  
-A: Product remaining capacity is re-validated *inside* the distributed lock. The lock key is `buy_finance:{userID}:{productID}`, serializing concurrent purchases. Without the inner re-check, a TOCTOU race could still oversell.
+**Rate Snapshot Design**
+- `annual_rate` is stored in the position at purchase time, not referenced live from the product
+- Admin rate changes apply only to new purchases; existing holders keep their locked-in rate
 
-**Q: Why is `annual_rate` stored in the position rather than read from the product at settlement?**  
-A: Rate snapshots prevent retroactive changes. If the admin adjusts the product rate, existing holders keep their locked-in rate. New purchases get the new rate. This is a deliberate product-fairness design.
+**Daily Earnings Settlement (cron)**
+1. All active positions fetched
+2. `daily_rate = annual_rate / 365`; `gross_earning = amount × daily_rate` (truncated)
+3. Profit split: `trader_share = gross × traderRatio`; `user_share = gross - trader_share`
+4. `traderRatio` derived from `trader_profit` basis points: `(trader_profit - 10000) / 10000`
+5. Both credited in a DB transaction; earning release record inserted for audit
+
+**Redemption / Maturity**
+1. Position status updated to `matured` or `redeemed`
+2. Principal transferred back: `DecreaseUsable(escrow)` + `IncreaseUsable(user)` in one transaction

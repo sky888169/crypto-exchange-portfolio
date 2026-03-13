@@ -211,13 +211,23 @@ func (r *UserCoinRepo) IncreaseUsable(db *gorm.DB, userID, itemID int64, amount 
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How does the platform prevent double-spend on withdrawals?**  
-A: `RedisLock.TryLock("coin_out:{userID}:{itemID}")` ensures serial execution per user+asset pair. Inside the lock, balance is re-checked before the DB transaction, and `WHERE usable >= amount` in the UPDATE prevents negative balance at the DB level.
+**On-chain Deposit**
+1. Wallet service detects incoming transaction on a user's deposit address
+2. Internal API callback verified by shared token → idempotency check on `order_id`
+3. `IncreaseUsable()` credits user balance + `UserCoinLog` record inserted in one transaction
 
-**Q: What is the withdrawal review pipeline?**  
-A: KYC level → 24h quota → AML → risk score. If all pass and amount < auto-approve threshold, status is set to `pending` and a background worker (`cron` goroutine) picks it up for on-chain broadcast. Large amounts stay in `manual_review` status.
+**On-chain Withdrawal**
+1. User submits withdrawal request → 2FA verified
+2. Sequential checks: KYC level → 24h quota → AML → risk control (IP/device/frequency)
+3. Redis distributed lock acquired on `coin_out:{userID}:{itemID}` to prevent concurrent withdrawals
+4. Inside lock: balance re-checked → `DecreaseUsable()` + `UserCoinLog` + `UserExchange` record in one DB transaction
+5. Background worker polls `status=pending` orders and broadcasts on-chain; updates `tx_hash` and `status` on confirmation
 
-**Q: How is idempotency handled for duplicate callback calls?**  
-A: `UserCoinLog` has a unique index on `order_id`. Any duplicate settlement attempt fails with a unique constraint error, which the caller catches and treats as already-settled.
+**Internal Transfer (spot ↔ contract ↔ finance)**
+1. Redis lock acquired on `inner_transfer:{userID}:{itemID}`
+2. `DecreaseUsable(fromType)` + `IncreaseUsable(toType)` in a single DB transaction — no on-chain activity
+
+**Balance Safety Guarantee**
+- `WHERE usable >= amount` in every `DecreaseUsable` UPDATE prevents negative balance at the DB level even without application-layer checks

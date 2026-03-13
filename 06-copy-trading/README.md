@@ -163,13 +163,29 @@ func (h *CopyTradeHandler) TraderInfo(c *gin.Context) {
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How are follower orders sized relative to the trader's?**  
-A: `follower_size = trader_size × (follower_alloc / trader_total_aum)`. This ratio is computed in the order-mirroring goroutine every time the trader opens a position.
+**Trader Onboarding**
+1. Trader applies and is reviewed by admin → status set to `active`
+2. Trader configures `profit_ratio` (e.g. 0.20 = takes 20% of followers' profits) and `max_followers`
+3. Trader profile published to the public discovery list
 
-**Q: How is profit sharing settled?**  
-A: `SettleCopyProfit()` splits `follower_profit × trader.ProfitRatio` to the trader and the remainder to the follower, both in a single DB transaction using `shopspring/decimal` truncation.
+**Follower Subscribe**
+1. Follower browses trader list (sorted by ROI / followers / win rate)
+2. Submits subscribe request with `alloc_amount`
+3. Redis lock acquired → `DecreaseUsable` on follower's balance + `CopyRelation` record created
 
-**Q: How is trader privacy handled on the public list?**  
-A: The `TraderInfo` handler checks if the requester's `user_id == trader_id`. If so, `isTrader=true` is passed to the service layer, which adds private follower P&L details to the response. Public viewers only see aggregate stats.
+**Order Mirroring**
+1. When trader opens a position, mirroring service is triggered
+2. Each follower's order size = `trader_size × (follower_alloc / trader_total_aum)`
+3. Mirrored orders submitted to engine on behalf of each follower
+
+**Profit Settlement (on position close)**
+1. Follower's P&L calculated from close price vs. entry price
+2. `trader_share = follower_profit × trader.ProfitRatio` (truncated via `shopspring/decimal`)
+3. `follower_share = follower_profit - trader_share`
+4. Both credited in a single DB transaction; `total_profit` updated on the relation record
+
+**Public vs. Private Data**
+- Trader detail page is public (no auth required)
+- If requester's `user_id == trader_id`, private follower P&L data is included in the response; public viewers see aggregate stats only

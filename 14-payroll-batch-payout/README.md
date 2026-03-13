@@ -208,13 +208,31 @@ func (s *WageService) SubmitBatch(ctx context.Context, userID int64, taskID stri
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How is overdraw prevented for batch payouts?**  
-A: The total per-asset is aggregated first, and each asset's balance is validated *before* any deduction. Only after all checks pass does the transaction proceed — fail-fast, all-or-nothing.
+**Access Control**
+- Every payroll handler checks `account_type == TYPE_WAGE` from JWT claims as the first step
+- Regular user accounts are rejected before any business logic executes
 
-**Q: How is partial failure handled?**  
-A: Each recipient has an independent `coin_out_status` row. On-chain failures update only that row. The operator can view, investigate, and retry failed rows without re-processing successful ones.
+**Batch Preparation**
+1. Enterprise user uploads recipient list → stored in `WageExchangeTemp` staging table
+2. Operator previews and adjusts the list before final submission
 
-**Q: What prevents a regular user from accessing payroll APIs?**  
-A: `isWageAccount(c)` checks `account_type == TYPE_WAGE` from the JWT claims, set at account provisioning. This check runs at the top of every handler — before any business logic.
+**Batch Submission**
+1. Staged recipients loaded from temp table
+2. Total payout amount aggregated per asset (`itemID`)
+3. Balance sufficiency validated for all assets — fail-fast if any asset is short
+4. Redis lock acquired on `wage_batch:{userID}:{taskID}`
+5. DB transaction: `DecreaseUsable` per asset (total) + insert individual `WageExchange` rows (status: `pending broadcast`)
+
+**On-chain Broadcast**
+1. Background worker polls `coin_out_status = 1 (pending)` rows
+2. Each row broadcast to chain independently
+3. On success: `tx_hash` saved, status → `done`; on failure: status → `failed`
+
+**Partial Failure Handling**
+- Each recipient row has its own `coin_out_status`
+- Failed rows can be investigated and retried independently without affecting completed payouts
+
+**Audit Export**
+- Operator can export all payout records as CSV at any time, including `tx_hash` and timestamps for accounting reconciliation

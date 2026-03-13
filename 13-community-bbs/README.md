@@ -175,13 +175,24 @@ func (s *ProxyService) Forward(ctx context.Context, req ForwardReq) (map[string]
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: Why proxy to a separate BBS microservice?**  
-A: Social content has very different scaling characteristics (high read throughput, eventual consistency) vs. financial data (strong consistency, transactions). Separating them lets each scale independently. The monolith only enriches responses with financial context (trader stats).
+**Post Publish**
+1. Handler validates params (media type, content, topic tags) and sanitizes text via `filterWords`
+2. `ProxyService.Forward()` injects auth context as HTTP headers (`X-User-Id`, `X-Channel-Id`, `X-Lang`) and forwards to BBS microservice
+3. BBS microservice handles storage, fan-out to followers, and topic indexing
 
-**Q: How is trader data injected into post feeds efficiently?**  
-A: After the BBS service returns the post list, `BatchGetStats()` runs a single Redis pipeline to load stats for all author IDs. Trader stats are merged into each post before returning — one batch lookup, not N individual lookups.
+**Post Feed (with Trader Enrichment)**
+1. BBS microservice returns paginated post list
+2. All unique author IDs extracted from the list
+3. `BatchGetStats()` runs a single Redis pipeline to load trader stats for all authors at once
+4. Stats (ROI, follower count, win rate) merged into each post's author object before returning to client
+5. Non-trader authors are unaffected; only trader-authors get the injected stats
 
-**Q: How is content moderation handled?**  
-A: User-submitted content passes through a `filterWords` sanitizer in the Go layer. The BBS microservice may run additional AI moderation. User reports feed into a human review queue via the `Tencent Work` integration.
+**Social Interactions**
+- Like / Unlike, Comment, Collect, Follow, Report — all proxied to BBS microservice
+- Report submissions feed into a human review queue via Tencent Work integration
+
+**Architecture Rationale**
+- BBS microservice is stateless; the Go monolith provides all auth context via headers
+- Separation allows independent scaling: BBS handles high-read social traffic; monolith handles strong-consistency financial data

@@ -183,13 +183,26 @@ func (s *RiskControlService) CheckWithdrawRisk(ctx context.Context,
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How are AML proof files stored and audited?**  
-A: Files are uploaded to AWS S3; only the S3 URL is stored in `aml_material`. The user is added to a Redis sorted set (`ZADD aml_prove:uid:zset score=timestamp member=userID`), allowing the compliance team to process submissions in FIFO order.
+**Pre-operation Risk Check (every withdrawal / large trade)**
+1. IP checked against Redis blacklist (`SISMEMBER risk:ip:blacklist`)
+2. Withdrawal frequency checked via Redis counter (`INCR` + `EXPIRE 1h`); blocked if > 5/hour
+3. Wind control behavioral score fetched; blocked if score ≥ high-risk threshold
+4. Whitelist check — trusted accounts (VIP, market makers) bypass wind control
 
-**Q: How does the freeze mechanism work technically?**  
-A: `DecreaseUsable + IncreaseFrozen` inside a DB transaction. Total balance (`usable + frozen`) remains unchanged — only the spendable portion shrinks. Unfreeze requires admin action and creates a reversal audit record.
+**AML Proof Submission**
+1. User uploads PDF / MP4 / MOV (max 50MB); file type and extension validated
+2. Unique S3 key generated: `aml/{YYYYMMDD}/{userID}_{random}{ext}`
+3. File uploaded to AWS S3; only the URL stored in `aml_material` (no binary in DB)
+4. User added to Redis sorted set (`ZADD aml_prove:uid:zset score=timestamp`) for FIFO compliance review queue
 
-**Q: What's the difference between RiskControl and WindControl?**  
-A: `RiskControlService` is rule-based (IP blacklist, device check, rate limiting — deterministic). `WindControlService` is behavioral/scoring-based (aggregates patterns over time, ML-influenced). Both run in sequence; a whitelist bypasses wind control for trusted accounts.
+**Asset Freeze (admin-triggered)**
+1. Admin calls freeze API with `targetUserID`, `itemID`, `amount`, `reason`
+2. Redis lock acquired on `freeze_asset:{userID}:{itemID}`
+3. DB transaction: `DecreaseUsable` + `IncreaseFrozen` → total balance unchanged, only spendable portion reduced
+4. Audit record inserted with `operator_id` for full traceability
+
+**Unfreeze**
+1. Admin reviews and approves unfreeze
+2. DB transaction: `DecreaseFrozen` + `IncreaseUsable` + reversal audit record inserted

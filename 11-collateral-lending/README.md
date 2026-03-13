@@ -173,13 +173,32 @@ func (m *LTVMonitor) checkAll(ctx context.Context) {
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How is LTV monitored in real-time?**  
-A: `LTVMonitor` runs as a persistent goroutine with a configurable `interval` (e.g., 30s). It reads fresh prices from Redis tick cache, computes `LTV = total_owed / collateral_value` using `shopspring/decimal`, and triggers liquidation or warning accordingly.
+**Loan Application**
+1. User selects collateral asset + borrow amount
+2. LTV validated: `borrow / (collateral × current_price) ≤ max_ltv`
+3. Liquidation price pre-calculated and shown to user: `liq_price = total_owed / (collateral × liq_ltv)`
+4. Redis lock acquired on `debit_apply:{userID}`
+5. DB transaction: `DecreaseUsable(user, collateral)` + `IncreaseUsable(escrow, collateral)` + `DecreaseUsable(escrow, borrow)` + `IncreaseUsable(user, borrow)` + insert `LoanOrder`
 
-**Q: What happens during forced liquidation?**  
-A: `Liquidate()` places a market sell order for the collateral. Proceeds repay `borrow + interest` first; any surplus returns to the user. If proceeds are insufficient (price gap), the platform absorbs the shortfall as bad debt.
+**Interest Accrual (hourly cron)**
+1. All active loans fetched
+2. `interest = principal × hourly_rate × elapsed_hours` (truncated, not rounded)
+3. `accrued_interest` incremented, `last_accrual` updated in a DB transaction
 
-**Q: How is interest accrued without running every second?**  
-A: A cron goroutine runs hourly. For each loan, `interest = principal × hourly_rate × elapsed_hours` is computed since `last_accrual` and appended atomically. Frequency-agnostic — works correctly even if a run is delayed.
+**LTV Monitoring (background goroutine)**
+1. Runs every N seconds; reads fresh collateral prices from Redis tick cache
+2. `LTV = (borrow_amount + accrued_interest) / (collateral_amount × current_price)`
+3. LTV ≥ `warn_ltv` → push notification to user
+4. LTV ≥ `liq_ltv` → `Liquidate()` triggered
+
+**Forced Liquidation**
+1. Market sell order placed for the collateral asset
+2. Proceeds repay `borrow + accrued_interest` first
+3. Surplus (if any) credited back to user's wallet
+4. If proceeds insufficient (price gap), platform absorbs the shortfall
+
+**Repayment**
+1. User repays principal + accrued interest
+2. DB transaction: debit user's wallet → credit escrow → release collateral back to user → mark loan `repaid`

@@ -172,13 +172,26 @@ func (s *OTCOrderService) Appeal(ctx context.Context, orderID, userID int64, rea
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How is the escrow mechanism implemented?**  
-A: On order creation, `DecreaseUsable(seller) + IncreaseUsable(escrow)` execute in one transaction. On completion, `DecreaseUsable(escrow) + IncreaseUsable(buyer)`. On cancel, it reverses to seller. The escrow is a system-owned `UserCoin` record.
+**Order Creation**
+1. Seller's crypto locked in escrow: `DecreaseUsable(seller)` + `IncreaseUsable(escrow)` in one transaction
+2. Order created with status `pending` (waiting for buyer's fiat payment)
 
-**Q: What prevents concurrent status changes (e.g., cancel and confirm racing)?**  
-A: Every state-mutating operation acquires `RedisLock("otc_order:{orderID}")`. Only one goroutine can transition the order state at a time.
+**Payment Flow**
+1. Buyer completes fiat payment off-platform (bank transfer, WeChat, etc.)
+2. Buyer calls `MarkPaid` → order status → `paid`; IM notification sent to merchant
 
-**Q: How are disputes resolved?**  
-A: Appealed orders enter a Redis-backed admin queue. Both parties upload evidence via the IM-style order chat. An admin reviews and calls the internal `AdminResolve` API, which triggers the same escrow-release logic as `ConfirmRelease`.
+**Release Flow**
+1. Merchant verifies fiat receipt → calls `ConfirmRelease`
+2. Redis lock acquired on `otc_order:{orderID}` to prevent concurrent state changes
+3. DB transaction: `DecreaseUsable(escrow)` + `IncreaseUsable(buyer)` → status → `completed`
+
+**Cancel Flow**
+1. Allowed only before buyer marks payment sent (status < `paid`)
+2. Redis lock acquired → DB transaction: `DecreaseUsable(escrow)` + `IncreaseUsable(seller)` → status → `cancelled`
+
+**Dispute Flow**
+1. Either party calls `Appeal` after payment is marked sent → status → `appeal`
+2. Both parties upload evidence via IM-style order chat
+3. Admin reviews and resolves via `AdminResolve` API, triggering the same escrow-release logic as `ConfirmRelease` or `Cancel`

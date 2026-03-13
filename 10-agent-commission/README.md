@@ -212,13 +212,31 @@ func (s *CommissionService) UpdateRateCascade(ctx context.Context,
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How is the multi-level hierarchy stored and queried efficiently?**  
-A: Flattened into a single row (`user_level_1` ... `user_level_N`). At trade time, one `SELECT` gives all ancestors — no recursive CTE or self-joins. Ancestor lookup is O(1) regardless of chain depth.
+**Agent Hierarchy Initialization (at registration)**
+1. Invite code parsed → inviter's `UserAgentRelation` record loaded
+2. New user's hierarchy built by shifting inviter's chain by 1 level: `UserLevel1 = inviterID`, `UserLevel2 = inviter.UserLevel1`, etc.
+3. Hierarchy truncated at channel's `max_level` setting
+4. Flattened record inserted — enables O(1) ancestor lookup at trade time (no recursive joins)
 
-**Q: How are rate changes propagated without lost updates?**  
-A: `AtomicAdjustRate` issues `UPDATE SET lower_rebate_rate = lower_rebate_rate + ?` — a single atomic SQL increment. All downline updates run inside one transaction, so either all propagate or none do.
+**Commission Calculation (after each trade)**
+1. `UserAgentRelation` for the trader fetched in one `SELECT`
+2. `chain_rebate = trade_fee × channel_rebate_rate`
+3. Direct superior's share: `higher_amount = chain_rebate × higher_extract_rate`
+4. Trader self-rebate: `trade_rebate = chain_rebate × trade_rebate_rate`
+5. `CommissionOrder` + distribution records inserted in one DB transaction (status: pending review)
 
-**Q: How does commission recovery work for violations?**  
-A: `CommissionRecoveryModel` defines rules by type: (1) compliant ratio, (2) full clawback for violations, (3) rejected-audit recovery. A cron job matches distributed commissions against recovery rules and issues reversal entries.
+**Distribution Lifecycle**
+- `STATUS_ING (1)` → audit review → `STATUS_READY_SEND (2)` → payout cron → `STATUS_SENT (3)`
+- `REBATE_SOURCE_LOWER`: commission earned from downline trading
+- `REBATE_SOURCE_TRADE`: self-trading rebate
+
+**Rate Change Cascade**
+1. Agent updates their `lower_extract_rate` on an invite code
+2. `UpdateRateCascade()` loads all downline codes and issues atomic SQL increment per code: `UPDATE SET lower_rebate_rate = lower_rebate_rate + delta` inside one transaction
+
+**Commission Recovery (violations)**
+1. Cron job matches settled distributions against `CommissionRecovery` rules
+2. Type 1 (compliant): apply partial recovery ratio; Type 2 (violation): full clawback; Type 3 (rejected audit): reverse specific distributions
+3. Reversal entries created; net payout adjusted accordingly

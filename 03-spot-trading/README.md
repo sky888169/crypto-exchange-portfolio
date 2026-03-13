@@ -298,13 +298,24 @@ func (s *IcebergService) OnChunkFilled(ctx context.Context, icebergID string, us
 }
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: Where does matching happen?**  
-A: The Go backend is purely responsible for fund locking and order submission. Matching is delegated to a high-performance Go/Rust matching engine via gRPC. Results are delivered via webhook callback, triggering balance settlement.
+**Standard Order Flow**
+1. Handler validates parameters → checks trading permission flag and symbol availability on this channel
+2. Price and amount truncated to symbol precision using `decimal.Truncate()` (never rounded up)
+3. Lock amount calculated: buy → `price × amount` (quote currency); sell → `amount` (base currency)
+4. Redis lock acquired on `spot_order:{userID}` → balance re-checked inside lock
+5. DB transaction: `DecreaseUsable` + `IncreaseFrozen` + insert `SpotOrder` record
+6. Order submitted to matching engine asynchronously via gRPC
+7. On fill callback: frozen funds released, counter-asset credited, order status updated
 
-**Q: How are float precision issues avoided?**  
-A: All financial arithmetic uses `shopspring/decimal`, which provides arbitrary-precision decimal math. Display truncation uses `.Truncate(n)` — never `Round()` for financial values to avoid crediting more than earned.
+**Iceberg Order Flow**
+1. Total funds locked upfront for the full `totalAmount`
+2. Iceberg state (`remaining`, `visible`, `price`) stored in Redis with 24h TTL
+3. First visible chunk submitted to order book immediately
+4. Each time a chunk fills (callback), `OnChunkFilled()` reads Redis state, submits next chunk (`min(visible, remaining)`)
+5. When `remaining = 0`, Redis key deleted and iceberg order fully completed
 
-**Q: How does the iceberg order work technically?**  
-A: Total funds are locked upfront. Iceberg state (remaining amount) is stored in Redis. Each time a chunk fills (via callback), the next chunk is submitted. The order book only sees `visibleAmount` at any time.
+**Cancel Flow**
+1. Cancel request forwarded to matching engine
+2. Engine releases frozen funds back to usable balance and updates order status to `cancelled`

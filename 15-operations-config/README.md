@@ -168,13 +168,32 @@ const (
 )
 ```
 
-## Interview Talking Points
+## Process Summary
 
-**Q: How does multi-tenancy work — one codebase serving many brands?**  
-A: Every request carries a `channel_id` (derived from domain or JWT claim). All DB queries, config lookups, and feature checks are scoped by `channel_id`. Redis caches are also keyed by `channel_id`. A single binary serves all brands.
+**Request Scoping**
+1. Every incoming request carries a `channel_id` (derived from domain or JWT claim)
+2. All DB queries, config lookups, permission checks, and cache keys are scoped by `channel_id`
+3. A single binary serves all white-label brands with zero code branching
 
-**Q: How are feature flags managed?**  
-A: `GetConfig()` returns a `FeatureFlags` JSON map from Redis (5-min TTL). Admins update via admin panel; the update handler calls `InvalidateConfig()` to clear the cache. Apps pick up new flags on the next request.
+**App Startup Config**
+1. Client calls `GET /api/v1/site/config` on launch
+2. `ChannelConfigService.GetConfig()` checks Redis cache (`channel:config:{channelID}`, 5-min TTL)
+3. On miss: loads from DB, marshals to JSON, caches for 5 minutes
+4. Returns: maintenance flag, deposit/withdraw switches, feature flag map, latest version, active announcement
 
-**Q: How is the language pack handled for 10+ languages across multiple brands?**  
-A: Base strings in `static_lang`, channel overrides in `channel_lang`. `GetLang` merges them (channel wins), caches the merged result for 1 hour. The full pack is returned once; the client renders locally.
+**Feature Flag Updates**
+1. Admin updates a flag via admin panel
+2. Update handler saves to DB + calls `InvalidateConfig(channelID)` to delete the Redis cache key
+3. All subsequent app requests get the updated flags on the next cache miss
+
+**Language Pack**
+1. Client calls `GET /api/v1/lang` with `lang` header (e.g. `zh-CN`, `en-US`)
+2. Cache key: `lang:{channelID}:{lang}` (1-hour TTL)
+3. On miss: load base strings from `static_lang` + load channel-specific overrides from `channel_lang`
+4. Merge: channel overrides win over base strings
+5. Merged map cached as JSON; full pack returned — client renders all UI locally
+
+**Permission Middleware**
+1. `RequirePermission("withdraw")` middleware reads `user_id` + `channel_id` from JWT
+2. Checks against per-user permission flags in DB/cache
+3. Rejects request with 403 before any handler logic executes if flag is blocked
